@@ -21,6 +21,18 @@ import kotlin.io.path.writeText
 class StaticPackageMigrationTests {
 
     @Test
+    fun `a collision leaves references and paths untouched`(@TempDir root: Path) {
+        root.file("src/main/kotlin/a/Foo.kt", "package a")
+        root.file("src/main/kotlin/b/Foo.kt", "package b")
+        root.file("src/main/kotlin/Other.kt", "import a.Foo")
+        org.junit.jupiter.api.assertThrows<IllegalArgumentException> {
+            ProjectMigration.changePackageName("a", "b").applyTo(Project.jvm(root))
+        }
+        assertThat(root.resolve("src/main/kotlin/Other.kt").readText()).isEqualTo("import a.Foo")
+        assertThat(root.resolve("src/main/kotlin/a/Foo.kt").readText()).isEqualTo("package a")
+    }
+
+    @Test
     fun `only whole package segments are migrated, in contents and paths`(@TempDir temporaryDirectory: Path) {
 
         val root = temporaryDirectory.resolve("a/b/c-service").createDirectories()

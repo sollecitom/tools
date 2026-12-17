@@ -74,6 +74,27 @@ class WorkspaceLicenseAuditTests {
         assertThat(exitCode).isEqualTo(0)
     }
 
+    @Test
+    fun `malformed snapshots cannot pass as empty`(@TempDir root: Path) {
+        val workspace = AuditedWorkspace(root)
+        root.resolve("repo/build/reports/license-audit/dependency-snapshot.json")
+            .writeText("""{"repo":"repo","components":"broken"}""")
+        org.junit.jupiter.api.assertThrows<org.json.JSONException> { workspace.audit() }
+    }
+
+    @Test
+    fun `a forced run reads changed licenses and ignores comments`(@TempDir root: Path) {
+        val workspace = AuditedWorkspace(root)
+        workspace.writePom("MIT")
+        assertThat(workspace.audit()).isEqualTo(0)
+        workspace.writePom("GPL-3.0-only")
+        assertThat(workspace.audit(force = true)).isEqualTo(1)
+        workspace.writePom("MIT")
+        val pom = root.resolve(".workspace-run-state/license-audit/poms/invalid/test/component/1.0/component-1.0.pom")
+        pom.writeText("""<project><!-- <license><name>MIT</name></license> --></project>""")
+        assertThat(workspace.audit(force = true)).isEqualTo(1)
+    }
+
     private class AuditedWorkspace(private val root: Path) {
 
         private val repoReports = root.resolve("$REPO/build/reports/license-audit")
@@ -107,7 +128,7 @@ class WorkspaceLicenseAuditTests {
             statePath.writeText(state.toString())
         }
 
-        fun audit(today: LocalDate = LocalDate.parse("2026-01-01")): Int = WorkspaceLicenseAudit(workspaceRoot = root, force = false, outputMode = OutputMode.COMPACT, out = {}, today = today).run(listOf(REPO))
+        fun audit(today: LocalDate = LocalDate.parse("2026-01-01"), force: Boolean = false): Int = WorkspaceLicenseAudit(workspaceRoot = root, force = force, outputMode = OutputMode.COMPACT, out = {}, today = today).run(listOf(REPO))
 
         companion object {
             const val REPO = "repo"

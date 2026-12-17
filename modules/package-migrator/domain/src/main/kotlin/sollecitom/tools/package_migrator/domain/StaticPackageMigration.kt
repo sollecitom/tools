@@ -3,7 +3,9 @@ package sollecitom.tools.package_migrator.domain
 import sollecitom.libs.swissknife.logger.core.loggable.Loggable
 import java.io.File
 import java.nio.file.Path
-import java.util.UUID
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import kotlin.io.path.createDirectories
 import kotlin.io.path.deleteExisting
 import kotlin.io.path.isDirectory
@@ -17,65 +19,61 @@ internal data class StaticPackageMigration(private val fromPackage: Package, pri
 
     override fun applyTo(project: Project) {
 
-        val temporaryPackage = newTemporaryPackage()
-        project.rewriteReferences(fromPackage, toPackage)
-        project.movePackage(fromPackage, temporaryPackage)
-        project.movePackage(temporaryPackage, toPackage)
-    }
-
-    private fun Project.rewriteReferences(originalPackage: Package, targetPackage: Package) {
-
-        val references = originalPackage.referencesRegex()
-        notExcludedFiles.forEach { file ->
-            file.replaceTextIfPresent(references) { reference -> if (reference.groups[PATH_REFERENCE] != null) targetPackage.asPath.pathString else targetPackage.name }
-        }
-    }
-
-    private fun Project.movePackage(originalPackage: Package, targetPackage: Package) {
-
-        notExcludedFiles.filter { it.isWithinPackage(originalPackage, root) }.forEach { file ->
-            file.movePackage(originalPackage, targetPackage, root)
-        }
-        directoriesWithinPackage(originalPackage).forEach { directory ->
-            if (directory.isEmpty) {
-                directory.path.deleteWithEmptyParents(originalPackage, root)
-            } else {
-                directory.path.movePackage(originalPackage, targetPackage, root)
+        val root = project.rootDirectory.path
+        val references = fromPackage.referencesRegex()
+        val changes = project.rootDirectory.files.filterNot { it.isWithinFolder(project.excludedFolderNames, root) || Files.isSymbolicLink(it) }
+            .mapNotNull { source ->
+                val segments = source.segmentsWithin(root)
+                val start = segments.indexOfPackage(fromPackage)
+                val target = if (start == null) source else
+                    (segments.take(start) + toPackage.segments + segments.drop(start + fromPackage.segments.size)).fold(root, Path::resolve)
+                val replacement = if (source.fileName.toString().substringAfterLast('.') in textExtensions) {
+                    val original = source.readText()
+                    original.replace(references) {
+                        if (it.groups[PATH_REFERENCE] != null) toPackage.asPath.pathString else toPackage.name
+                    }.takeUnless { it == original }
+                } else null
+                if (target == source && replacement == null) null else Change(source, target, replacement)
+            }.toList()
+        val sources = changes.map { it.source }.toSet()
+        require(changes.map { it.target }.distinct().size == changes.size) { "Multiple sources have the same destination" }
+        for ((_, target) in changes) {
+            require(target in sources || !Files.exists(target, LinkOption.NOFOLLOW_LINKS)) { "Destination exists: $target" }
+            generateSequence(target.parent) { it.parent }.takeWhile { it != root }.forEach {
+                require(!Files.exists(it, LinkOption.NOFOLLOW_LINKS) || Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS)) { "Unsafe destination: $it" }
             }
         }
+        if (changes.isEmpty()) return
+        val backup = Files.createTempDirectory(root, ".package-migration-")
+        val staged = mutableListOf<Pair<Path, Path>>()
+        val written = mutableListOf<Path>()
+        try {
+            for ((source) in changes) {
+                val saved = backup.resolve(root.relativize(source))
+                saved.parent.createDirectories()
+                source.moveTo(saved)
+                staged.add(source to saved)
+            }
+            for ((source, target, replacement) in changes) {
+                target.parent.createDirectories()
+                Files.copy(backup.resolve(root.relativize(source)), target, StandardCopyOption.COPY_ATTRIBUTES)
+                written.add(target)
+                if (replacement != null) target.writeText(replacement)
+            }
+        } catch (failure: Exception) {
+            logger.info { "Restoring originals from $backup" }
+            written.asReversed().forEach { Files.deleteIfExists(it) }
+            staged.asReversed().forEach { (source, saved) -> saved.moveTo(source) }
+            backup.toFile().deleteRecursively()
+            throw failure
+        }
+        backup.toFile().deleteRecursively()
+        changes.filter { it.source != it.target }.map { it.source }.forEach {
+            if (it.parent.isDirectory()) it.deleteEmptyParents(upTo = it.sourceSetRoot(fromPackage, root))
+        }
     }
 
-    private fun newTemporaryPackage() = "package_migration_${UUID.randomUUID().toString().replace("-", "")}".let(::Package)
-
-    private val Project.root: Path get() = rootDirectory.path
-
-    private val Project.notExcludedFiles get() = rootDirectory.files.filterNot { it.isWithinFolder(excludedFolderNames, root) }
-
-    private fun Project.directoriesWithinPackage(containingPackage: Package): Sequence<Directory> = rootDirectory.directories
-        .filterNot { it.isWithinFolder(excludedFolderNames, root) }
-        .filter { it.isWithinPackage(containingPackage, root) }
-        .sortedByDescending { it.pathString.length }
-        .filter { it.isDirectory() }
-        .map(::Directory)
-
-    private fun Path.movePackage(originalPackage: Package, targetPackage: Package, root: Path) {
-
-        val segments = segmentsWithin(root)
-        val start = checkNotNull(segments.indexOfPackage(originalPackage)) { "$this is not within package ${originalPackage.name}" }
-        val newSegments = segments.take(start) + targetPackage.segments + segments.drop(start + originalPackage.segments.size)
-        val newPath = newSegments.fold(root, Path::resolve)
-        newPath.parent.createDirectories()
-        moveTo(newPath)
-        logger.info { "Moved $this to $newPath" }
-        deleteEmptyParents(upTo = sourceSetRoot(originalPackage, root))
-    }
-
-    private fun Path.deleteWithEmptyParents(containingPackage: Package, root: Path) {
-
-        deleteExisting()
-        logger.info { "Deleted directory $this" }
-        deleteEmptyParents(upTo = sourceSetRoot(containingPackage, root))
-    }
+    private data class Change(val source: Path, val target: Path, val replacement: String?)
 
     private fun Path.deleteEmptyParents(upTo: Path) = generateSequence(parent, Path::getParent)
         .takeWhile { it != upTo && it.startsWith(upTo) }
@@ -88,16 +86,6 @@ internal data class StaticPackageMigration(private val fromPackage: Package, pri
     private fun Path.sourceSetRoot(containingPackage: Package, root: Path): Path = segmentsWithin(root)
         .let { segments -> segments.take(checkNotNull(segments.indexOfPackage(containingPackage))) }
         .fold(root, Path::resolve)
-
-    private fun Path.replaceTextIfPresent(target: Regex, replacement: (MatchResult) -> CharSequence) {
-
-        val originalContent = readText()
-        val newContent = originalContent.replace(target, replacement)
-        newContent.takeUnless { it == originalContent }?.let {
-            writeText(it)
-            logger.info { "Modified file $this" }
-        }
-    }
 
     private fun Path.isWithinFolder(folderNames: Set<String>, root: Path) = segmentsWithin(root).takeWhile { it != SOURCE_DIRECTORY_NAME }.any { it in folderNames }
 
@@ -126,6 +114,7 @@ internal data class StaticPackageMigration(private val fromPackage: Package, pri
 
     companion object : Loggable() {
 
+        private val textExtensions = setOf("kt", "kts", "java", "groovy", "scala", "xml", "json", "properties", "yaml", "yml", "md", "txt", "toml", "gradle", "conf")
         private const val PATH_REFERENCE = "path"
         private const val SOURCE_DIRECTORY_NAME = "src"
         private const val SOURCE_SET_ROOT_DEPTH = 3

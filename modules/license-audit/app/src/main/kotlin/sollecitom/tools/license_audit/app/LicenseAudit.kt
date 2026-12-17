@@ -3,6 +3,11 @@ package sollecitom.tools.license_audit.app
 import org.json.JSONArray
 import org.json.JSONObject
 import org.yaml.snakeyaml.Yaml
+import org.w3c.dom.Element
+import org.xml.sax.InputSource
+import java.io.StringReader
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
 import java.nio.file.Files
 import java.nio.file.Path
 import java.net.URI
@@ -30,8 +35,7 @@ import kotlin.io.path.relativeTo
 import kotlin.io.path.walk
 import kotlin.system.exitProcess
 
-private const val CACHE_SCHEMA_VERSION = 8
-private const val MAVEN_LICENSE_CACHE_SCHEMA_VERSION = 2
+private const val CACHE_SCHEMA_VERSION = 9
 private const val POLICY_OVERRIDE_RESOLUTION_SOURCE = "policy-override"
 private val retriableResolutionSources = setOf("missing", "parent-missing")
 
@@ -44,8 +48,7 @@ private val defaultRepos = listOf(
     "pillar",
     "tools",
     "examples",
-    "facts",
-    "backend-skeleton",
+    "quality-scorer",
     "modulith-example",
     "element-service-example",
     "lattice",
@@ -104,7 +107,6 @@ internal class WorkspaceLicenseAudit(
             .flatMap { result -> result.allowedLicenseCounts.entries }
             .groupingBy { entry -> entry.key }
             .fold(0) { acc, entry -> acc + entry.value }
-        licenseResolver.flush()
 
         printWarnings(warnings)
         printAllowedLicenseCounts(allowedLicenseCounts)
@@ -120,7 +122,7 @@ internal class WorkspaceLicenseAudit(
         val dependencyFingerprint = computeDependencyFingerprint(repoPath)
         val waivers = loadWaivers(repoPath, warnings)
         val policyFingerprint = computePolicyFingerprint(repoPath, waivers)
-        val cachedState = loadCacheState(cachePath)
+        val cachedState = loadCacheState(cachePath)?.takeIf { it.schemaVersion == CACHE_SCHEMA_VERSION }
 
         if (!force &&
             cachedState?.schemaVersion == CACHE_SCHEMA_VERSION &&
@@ -225,27 +227,19 @@ internal class WorkspaceLicenseAudit(
         val path = repoPath.resolve("build/reports/license-audit/dependency-snapshot.json")
         require(path.exists()) { "Expected dependency snapshot at $path" }
         val json = path.readText().let(::JSONObject)
-        val components = json.optJSONArray("components") ?: JSONArray()
-        return DependencySnapshot(
-            repo = json.optString("repo").ifBlank { repoPath.name },
-            components = buildList {
-                repeat(components.length()) { index ->
-                    val component = components.optJSONObject(index) ?: return@repeat
-                    add(
-                        SnapshotComponent(
-                            coordinate = component.getString("coordinate"),
-                            configurations = component.optJSONArray("configurations")?.let { configurationArray ->
-                                buildList {
-                                    repeat(configurationArray.length()) { configurationIndex ->
-                                        configurationArray.optString(configurationIndex).takeIf { it.isNotBlank() }?.let(::add)
-                                    }
-                                }
-                            }.orEmpty().sorted(),
-                        )
-                    )
-                }
-            }.sortedBy { it.coordinate },
-        )
+        require(json.getString("repo") == repoPath.name) { "Unexpected repo in $path" }
+        val components = json.getJSONArray("components")
+        val entries = List(components.length()) { index ->
+            val component = components.getJSONObject(index)
+            val coordinate = component.getString("coordinate")
+            require(coordinate.isNotBlank()) { "Missing dependency coordinate in $path" }
+            val configurations = component.getJSONArray("configurations")
+            SnapshotComponent(
+                coordinate = coordinate,
+                configurations = List(configurations.length()) { configurations.getString(it).also { name -> require(name.isNotBlank()) } }.sorted()
+            )
+        }
+        return DependencySnapshot(repo = repoPath.name, components = entries.sortedBy { it.coordinate })
     }
 
     private fun evaluateRepoFromSnapshot(
@@ -726,6 +720,7 @@ internal class WorkspaceLicenseAudit(
     private fun runCommand(workingDirectory: java.nio.file.Path, command: List<String>) {
         val process = ProcessBuilder(command)
             .directory(workingDirectory.toFile())
+            .apply { if (force) environment()["FORCE_LICENSE_AUDIT"] = "1" }
             .inheritIO()
             .start()
         val exitCode = process.waitFor()
@@ -942,10 +937,8 @@ internal class LicenseClassifier(
 internal class MavenLicenseResolver(
     workspaceRoot: java.nio.file.Path,
 ) {
-    private val cachePath = workspaceRoot.resolve(".workspace-run-state/license-audit/maven-license-cache.json")
     private val fetchedPomRoot = workspaceRoot.resolve(".workspace-run-state/license-audit/poms")
     private val cache = linkedMapOf<String, MavenLicenseCacheEntry>()
-    private var dirty = false
     private val localPomRoots = buildList {
         add(Path(System.getProperty("user.home"), ".gradle", "caches", "modules-2", "files-2.1"))
         addAll(
@@ -962,38 +955,15 @@ internal class MavenLicenseResolver(
         "https://packages.confluent.io/maven",
     )
 
-    init {
-        loadCache()
-    }
-
     fun resolveCoordinate(coordinate: String): MavenLicenseResolution {
         val parsed = parseCoordinate(coordinate) ?: return MavenLicenseResolution(emptyList(), "not-maven")
         return resolveCoordinate(parsed, linkedSetOf())
     }
 
-    fun flush() {
-        if (!dirty) return
-        cachePath.parent.createDirectories()
-        val json = JSONObject(
-            mapOf(
-                "schemaVersion" to MAVEN_LICENSE_CACHE_SCHEMA_VERSION,
-                "entries" to JSONObject(
-                    cache.entries.associate { (key, value) ->
-                        key to JSONObject(
-                            mapOf(
-                                "licenses" to JSONArray(value.licenses),
-                                "source" to value.source,
-                            )
-                        )
-                    }
-                )
-            )
-        )
-        cachePath.outputStream().use { output -> output.writer().use { writer -> writer.write(json.toString(2) + "\n") } }
-        dirty = false
-    }
-
     private fun resolveCoordinate(coordinate: MavenCoordinate, visited: MutableSet<String>): MavenLicenseResolution {
+        require(listOf(coordinate.group, coordinate.artifact, coordinate.version).all {
+            it.isNotBlank() && '/' !in it && '\\' !in it && it !in setOf(".", "..")
+        }) { "Invalid Maven coordinate" }
         val key = coordinate.key
         if (!visited.add(key)) return MavenLicenseResolution(emptyList(), "cycle")
         cache[key]?.let { cached ->
@@ -1008,14 +978,15 @@ internal class MavenLicenseResolver(
             return MavenLicenseResolution(emptyList(), "missing")
         }
 
-        val pomText = pomPath.readText()
-        val directLicenses = extractLicenseNames(pomText)
+        val project = readProject(pomPath.readText())
+        val directLicenses = project.children("licenses").flatMap { it.children("license") }
+            .mapNotNull { it.field("name") }.distinct()
         if (directLicenses.isNotEmpty()) {
             remember(key, directLicenses, source = "pom")
             return MavenLicenseResolution(directLicenses, "pom")
         }
 
-        val parent = extractParentCoordinate(pomText)
+        val parent = project.children("parent").singleOrNull()?.parentCoordinate()
         if (parent != null) {
             val inherited = resolveCoordinate(parent, visited)
             remember(key, inherited.licenses, source = if (inherited.licenses.isEmpty()) "parent-missing" else "parent")
@@ -1027,35 +998,8 @@ internal class MavenLicenseResolver(
     }
 
     private fun remember(key: String, licenses: List<String>, source: String) {
-        val previous = cache[key]
-        val next = MavenLicenseCacheEntry(licenses = licenses, source = source)
-        if (previous != next) {
-            cache[key] = next
-            dirty = true
-        }
-    }
-
-    private fun loadCache() {
-        if (!cachePath.exists()) return
-        runCatching {
-            val json = cachePath.readText().let(::JSONObject)
-            if (json.optInt("schemaVersion") != MAVEN_LICENSE_CACHE_SCHEMA_VERSION) {
-                cache.clear()
-                dirty = true
-                return@runCatching
-            }
-            val entries = json.optJSONObject("entries") ?: return@runCatching
-            entries.keys().forEach { key ->
-                val entry = entries.optJSONObject(key) ?: return@forEach
-                val licenses = buildList {
-                    val array = entry.optJSONArray("licenses") ?: JSONArray()
-                    repeat(array.length()) { index ->
-                        array.optString(index).takeIf { it.isNotBlank() }?.let(::add)
-                    }
-                }
-                cache[key] = MavenLicenseCacheEntry(licenses = licenses, source = entry.optString("source"))
-            }
-        }
+        // Cache only within this audit. A fresh evaluation must see edited POMs and their parents.
+        cache[key] = MavenLicenseCacheEntry(licenses = licenses, source = source)
     }
 
     private fun parseCoordinate(coordinate: String): MavenCoordinate? {
@@ -1101,24 +1045,33 @@ internal class MavenLicenseResolver(
         return null
     }
 
-    private fun extractLicenseNames(pomText: String): List<String> =
-        Regex("(?s)<license>\\s*.*?<name>\\s*([^<]+?)\\s*</name>.*?</license>")
-            .findAll(pomText)
-            .map { match -> match.groupValues[1].trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .toList()
+    private fun readProject(text: String): Element {
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+            setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+        }
+        val root = factory.newDocumentBuilder().parse(InputSource(StringReader(text))).documentElement
+        require(root.localName == "project") { "Expected Maven project" }
+        return root
+    }
 
-    private fun extractParentCoordinate(pomText: String): MavenCoordinate? {
-        val match = Regex(
-            "(?s)<parent>\\s*.*?<groupId>\\s*([^<]+?)\\s*</groupId>\\s*.*?<artifactId>\\s*([^<]+?)\\s*</artifactId>\\s*.*?<version>\\s*([^<]+?)\\s*</version>.*?</parent>"
-        ).find(pomText) ?: return null
+    private fun Element.children(name: String): List<Element> =
+        (0 until childNodes.length).mapNotNull { childNodes.item(it) as? Element }
+            .filter { it.localName == name && it.namespaceURI == namespaceURI }
+
+    private fun Element.field(name: String): String? =
+        children(name).singleOrNull()?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun Element.parentCoordinate(): MavenCoordinate? {
         return MavenCoordinate(
-            group = match.groupValues[1].trim(),
-            artifact = match.groupValues[2].trim(),
-            version = match.groupValues[3].trim(),
+            group = field("groupId") ?: return null,
+            artifact = field("artifactId") ?: return null,
+            version = field("version") ?: return null,
         )
     }
+
 }
 
 internal data class LicensePolicy(

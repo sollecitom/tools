@@ -1,10 +1,9 @@
 plugins {
-    id("sollecitom.kotlin-library-conventions")
+    id("sollecitom.kotlin-wiring-conventions")
 }
 
 dependencies {
     implementation(projects.toolsPackageMigratorDomain)
-    implementation(libs.swissknife.kotlin.extensions)
 
     runtimeOnly(libs.swissknife.logger.slf4j.adapter)
 }

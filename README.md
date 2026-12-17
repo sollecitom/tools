@@ -42,3 +42,7 @@ just updateDependencies
 just publishLibraries
 
 ```
+
+### Migrate a JVM package
+
+Run the package migrator with an explicit root and one mapping, for example `--project /path/to/project --from com.example.old --to com.example.new`. It checks for collisions before editing sources and stages originals under the project root. If the process is interrupted, inspect any remaining `.package-migration-*` directory before running it again.

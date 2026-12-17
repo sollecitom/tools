@@ -1,11 +1,9 @@
 plugins {
-    id("sollecitom.kotlin-library-conventions")
+    id("sollecitom.kotlin-domain-conventions")
 }
 
 dependencies {
-    api(libs.swissknife.logger.core)
-
-    implementation(libs.swissknife.kotlin.extensions)
+    implementation(libs.swissknife.logger.core)
 
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)

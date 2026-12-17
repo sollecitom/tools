@@ -1,13 +1,11 @@
 plugins {
-    id("sollecitom.kotlin-library-conventions")
+    id("sollecitom.kotlin-wiring-conventions")
     application
 }
 
 dependencies {
     implementation(libs.org.json)
     implementation(libs.snakeyaml)
-
-    runtimeOnly(libs.swissknife.logger.slf4j.adapter)
 
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)
