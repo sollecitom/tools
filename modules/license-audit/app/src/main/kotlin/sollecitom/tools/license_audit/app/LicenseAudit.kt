@@ -48,7 +48,6 @@ private val defaultRepos = listOf(
     "pillar",
     "tools",
     "examples",
-    "quality-scorer",
     "modulith-example",
     "element-service-example",
     "lattice",
