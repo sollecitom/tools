@@ -1,7 +1,7 @@
 [versions]
 # libraries
 kotlin = "2.5.0"
-sollecitom-swissknife = "1.0.84"
+sollecitom-swissknife = "1.0.85"
 org-json = "20261213"
 snakeyaml = "2.7"
 junit-jupiter = "6.1.3"
